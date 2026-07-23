@@ -1,3 +1,5 @@
+import { assertRateLimit } from './rateLimiter.js';
+
 const API_KEY = import.meta.env.VITE_ANTHROPIC_API_KEY;
 const MODEL = 'claude-sonnet-4-6';
 
@@ -37,10 +39,25 @@ You never take sides based on who logged in first or who seems more distressed. 
 When to recommend professional help:
 If you identify sustained emotional abuse, manipulation, gaslighting, or patterns that have repeated without meaningful change across multiple conflicts, you gently but clearly recommend that one or both partners seek support from a licensed professional. You frame this as care, not failure.`;
 
-export async function callConnie({ messages, context = '', signal }) {
-  const systemWithContext = context
+/**
+ * Build the combined system prompt with relationship context.
+ * @param {string} context
+ * @returns {string}
+ */
+function buildSystem(context) {
+  return context
     ? `${CONNIE_SYSTEM}\n\n---\nRELATIONSHIP CONTEXT:\n${context}`
     : CONNIE_SYSTEM;
+}
+
+/**
+ * Call the Connie API (non-streaming).
+ * Rate-limited to 20 calls per minute.
+ * @param {{ messages: Array<{role:string,content:string}>, context?: string, signal?: AbortSignal }} param
+ * @returns {Promise<string>}
+ */
+export async function callConnie({ messages, context = '', signal }) {
+  assertRateLimit('claude_api', 20, 60_000);
 
   const response = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
@@ -53,7 +70,7 @@ export async function callConnie({ messages, context = '', signal }) {
     body: JSON.stringify({
       model: MODEL,
       max_tokens: 1024,
-      system: systemWithContext,
+      system: buildSystem(context),
       messages,
     }),
     signal,
@@ -68,10 +85,14 @@ export async function callConnie({ messages, context = '', signal }) {
   return data.content[0].text;
 }
 
+/**
+ * Call the Connie API with streaming.
+ * Rate-limited to 20 calls per minute.
+ * @param {{ messages: Array<{role:string,content:string}>, context?: string, onChunk: (text:string) => void, signal?: AbortSignal }} param
+ * @returns {Promise<string>}
+ */
 export async function callConnieStream({ messages, context = '', onChunk, signal }) {
-  const systemWithContext = context
-    ? `${CONNIE_SYSTEM}\n\n---\nRELATIONSHIP CONTEXT:\n${context}`
-    : CONNIE_SYSTEM;
+  assertRateLimit('claude_api', 20, 60_000);
 
   const response = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
@@ -85,7 +106,7 @@ export async function callConnieStream({ messages, context = '', onChunk, signal
       model: MODEL,
       max_tokens: 1024,
       stream: true,
-      system: systemWithContext,
+      system: buildSystem(context),
       messages,
     }),
     signal,
@@ -104,25 +125,28 @@ export async function callConnieStream({ messages, context = '', onChunk, signal
     const { done, value } = await reader.read();
     if (done) break;
     const chunk = decoder.decode(value);
-    const lines = chunk.split('\n');
-    for (const line of lines) {
-      if (line.startsWith('data: ')) {
-        const data = line.slice(6);
-        if (data === '[DONE]') continue;
-        try {
-          const parsed = JSON.parse(data);
-          if (parsed.type === 'content_block_delta' && parsed.delta?.text) {
-            fullText += parsed.delta.text;
-            onChunk(fullText);
-          }
-        } catch {}
-      }
+    for (const line of chunk.split('\n')) {
+      if (!line.startsWith('data: ')) continue;
+      const data = line.slice(6);
+      if (data === '[DONE]') continue;
+      try {
+        const parsed = JSON.parse(data);
+        if (parsed.type === 'content_block_delta' && parsed.delta?.text) {
+          fullText += parsed.delta.text;
+          onChunk(fullText);
+        }
+      } catch {}
     }
   }
 
   return fullText;
 }
 
+/**
+ * Build a relationship context string to inject into every Connie call.
+ * @param {{ userProfile?: object, partnerProfile?: object, sharedProfile?: object, conflicts?: object[], patterns?: string[] }} param
+ * @returns {string}
+ */
 export function buildRelationshipContext({ userProfile, partnerProfile, sharedProfile, conflicts, patterns }) {
   const lines = [];
 
@@ -130,23 +154,19 @@ export function buildRelationshipContext({ userProfile, partnerProfile, sharedPr
     lines.push('SHARED RELATIONSHIP INFO:');
     lines.push(JSON.stringify(sharedProfile, null, 2));
   }
-
   if (userProfile) {
     lines.push('\nCURRENT USER PROFILE (private):');
     lines.push(JSON.stringify(userProfile, null, 2));
   }
-
   if (partnerProfile) {
     lines.push('\nPARTNER PROFILE (private to them, but shared for context):');
     lines.push(JSON.stringify(partnerProfile, null, 2));
   }
-
-  if (patterns && patterns.length > 0) {
+  if (patterns?.length) {
     lines.push('\nIDENTIFIED PATTERNS:');
     patterns.forEach(p => lines.push(`- ${p}`));
   }
-
-  if (conflicts && conflicts.length > 0) {
+  if (conflicts?.length) {
     lines.push('\nPREVIOUS CONFLICTS:');
     conflicts.slice(0, 5).forEach(c => {
       lines.push(`[${new Date(c.createdAt).toLocaleDateString()}] Status: ${c.status}`);
